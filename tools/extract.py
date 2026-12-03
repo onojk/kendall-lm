@@ -4,6 +4,8 @@
     python tools/extract.py                 # data/raw/own -> data/clean/own
     python tools/extract.py --show-stripped # print every block removed as front matter
     python tools/extract.py --no-strip      # keep everything
+    python tools/extract.py --dedup big_book_primes
+                                            # drop that book's paragraphs that repeat other books
 
 Supported: .epub .docx .md .markdown .txt .pdf
 External tools: pandoc (epub/docx/md), pdftotext from poppler-utils (pdf).
@@ -101,6 +103,7 @@ def normalize(text):
     text = re.sub(r"[^\S\n\t]+", " ", text)                           # collapse spaces
     text = "".join(c for c in text if c in "\n\t" or unicodedata.category(c)[0] != "C")
     text = "\n".join(l.rstrip() for l in text.split("\n"))
+    text = re.sub(r"(?m)^\s*\[\]\s*$", "", text)                    # pandoc's empty image/link stubs
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip() + "\n"
 
@@ -115,6 +118,34 @@ COPYRIGHT_RE = re.compile(
 TOC_HEAD_RE = re.compile(r"^\s*(table of )?contents\s*$", re.I)
 TOC_ENTRY_RE = re.compile(r"^(chapter|part|book|section|prologue|epilogue|introduction|preface|"
                           r"foreword|afterword|acknowledg|appendix|about the author|\d+[.)]?\s|[ivxlc]+[.)]\s)", re.I)
+
+
+LANDMARK_RE = re.compile(r"^\d+\.\s+(title page|cover|table of contents|contents|begin reading|start|"
+                         r"copyright|dedication|epigraph|about the author|landmarks)\s*$", re.I)
+LONE_HEADING_RE = re.compile(r"^\s*(copyright( page)?|title page|landmarks)\s*$", re.I)
+BACK_HEAD_RE = re.compile(r"^\s*(about the author|about jonathan kendall|also by .{0,60}|"
+                          r"other books by .{0,60}|books by .{0,60})\s*$", re.I)
+
+
+def strip_back_matter(text, max_frac=0.05):
+    """Cut 'About the Author' / 'Also by' sections at the end of the book.
+
+    Only cuts when everything from that heading to the end is under max_frac of the
+    book, so a chapter that merely mentions such a phrase is never truncated.
+    Returns (clean_text, removed_blocks).
+    """
+    blocks = text.split("\n\n")
+    total = len(text)
+    tail, cut = 0, None
+    for i in range(len(blocks) - 1, -1, -1):
+        tail += len(blocks[i]) + 2
+        if tail > max_frac * total:
+            break
+        if BACK_HEAD_RE.match(blocks[i]):
+            cut = i            # keep going: cut at the earliest such heading in the tail
+    if cut is None:
+        return text, []
+    return "\n\n".join(blocks[:cut]).strip() + "\n", blocks[cut:]
 
 
 def norm_entry(line):
@@ -141,6 +172,9 @@ def strip_front_matter(text, front_frac=0.15, max_blocks=400):
     i = 0
     while i < len(blocks):
         b = blocks[i]
+        lines = [l for l in b.split("\n") if l.strip()]
+        if i < window and (LONE_HEADING_RE.match(b) or (lines and all(LANDMARK_RE.match(l) for l in lines))):
+            removed.append(b); i += 1; continue
         if i < window and COPYRIGHT_RE.search(b) and len(b) < 1500:
             removed.append(b); i += 1; continue
         if i < window and TOC_HEAD_RE.match(b.split("\n")[0]):
@@ -163,6 +197,34 @@ def strip_front_matter(text, front_frac=0.15, max_blocks=400):
     return "\n\n".join(keep).strip() + "\n", removed
 
 
+# --------------------------------------------------------------------------- de-duplication
+
+SHINGLE = 8
+
+
+def shingles(text):
+    w = re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.lower())
+    return {" ".join(w[i:i + SHINGLE]) for i in range(len(w) - SHINGLE + 1)}
+
+
+def dedup_against(text, other_shingles, threshold):
+    """Drop paragraphs whose 8-word shingles are >= threshold found in other books.
+
+    Paragraphs shorter than 8 words (headings etc.) have no shingles and are kept.
+    Returns (text, kept_words, dropped_paragraphs, dropped_words).
+    """
+    keep, dropped, dropped_words = [], 0, 0
+    for para in text.split("\n\n"):
+        sh = shingles(para)
+        if sh and len(sh & other_shingles) / len(sh) >= threshold:
+            dropped += 1
+            dropped_words += len(para.split())
+        else:
+            keep.append(para)
+    out = "\n\n".join(keep).strip() + "\n"
+    return out, len(out.split()), dropped, dropped_words
+
+
 # --------------------------------------------------------------------------- main
 
 def slug(name):
@@ -176,6 +238,11 @@ def main():
     ap.add_argument("--dst", type=Path, default=ROOT / "data/clean/own")
     ap.add_argument("--no-strip", action="store_true", help="do not remove front matter")
     ap.add_argument("--show-stripped", action="store_true", help="print removed blocks")
+    ap.add_argument("--dedup", action="append", default=[], metavar="BOOK",
+                    help="output name (e.g. big_book_primes) whose paragraphs that repeat "
+                         "other books are dropped; other books stay whole. Repeatable.")
+    ap.add_argument("--dedup-threshold", type=float, default=0.5,
+                    help="fraction of a paragraph's 8-word shingles found elsewhere to drop it")
     args = ap.parse_args()
 
     files = sorted(p for p in args.src.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED)
@@ -186,7 +253,7 @@ def main():
         return
     args.dst.mkdir(parents=True, exist_ok=True)
 
-    seen = {}
+    seen, texts = {}, {}
     for p in files:
         name = slug(p.stem)
         if name in seen:   # same title in two formats: keep the first, warn
@@ -201,13 +268,27 @@ def main():
         removed = []
         if not args.no_strip:
             text, removed = strip_front_matter(text)
-        out = args.dst / f"{name}.txt"
-        out.write_text(text, encoding="utf-8")
-        print(f"  {p.name:40.40s} -> {out.name:32.32s} {len(text):>9,} chars  "
+            text, back = strip_back_matter(text)
+            removed += back
+        texts[name] = text
+        print(f"  {p.name:40.40s} -> {name + '.txt':32.32s} {len(text):>9,} chars  "
               f"({len(removed)} front-matter blocks removed)")
         if args.show_stripped:
             for b in removed:
                 print("      - " + b.replace("\n", " | ")[:110])
+
+    for target in args.dedup:
+        if target not in texts:
+            print(f"  ! --dedup {target}: no such book (choose from: {', '.join(texts)})")
+            continue
+        others = set().union(*(shingles(t) for n, t in texts.items() if n != target))
+        before = len(texts[target].split())
+        texts[target], kept, nd, dw = dedup_against(texts[target], others, args.dedup_threshold)
+        print(f"  dedup {target}: dropped {nd:,} paragraphs / {dw:,} words that repeat other books; "
+              f"kept {kept:,} of {before:,} words")
+
+    for name, text in texts.items():
+        (args.dst / f"{name}.txt").write_text(text, encoding="utf-8")
     for p in skipped:
         print(f"  ? {p.name}: unsupported type, skipped")
 

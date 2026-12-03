@@ -1,0 +1,4 @@
+{
+  "_comment": "Train/val split by whole book (names = files in data/clean/own without .txt). Read by train.py and finetune/build_dataset.py.",
+  "val": ["rooms_that_hold_us"]
+}

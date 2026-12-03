@@ -9,8 +9,8 @@ Needs `pandoc` and `poppler-utils` (`sudo apt install pandoc poppler-utils`).
 
 ```
 # drop EPUB / DOCX / MD / TXT / PDF files into data/raw/own/
-python3 tools/extract.py                  # -> data/clean/own/<book>.txt
-python3 tools/extract.py --show-stripped  # audit removed front matter
+python3 tools/extract.py --dedup big_book_primes   # -> data/clean/own/<book>.txt
+python3 tools/extract.py --dedup big_book_primes --show-stripped  # audit removed front/back matter
 python3 tools/stats.py                    # chars / words / tokens per book
 ```
 
