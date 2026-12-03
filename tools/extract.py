@@ -121,10 +121,38 @@ TOC_ENTRY_RE = re.compile(r"^(chapter|part|book|section|prologue|epilogue|introd
 
 
 LANDMARK_RE = re.compile(r"^\d+\.\s+(title page|cover|table of contents|contents|begin reading|start|"
-                         r"copyright|dedication|epigraph|about the author|landmarks)\s*$", re.I)
-LONE_HEADING_RE = re.compile(r"^\s*(copyright( page)?|title page|landmarks)\s*$", re.I)
+                         r"copyright|dedication|epigraph|about the author|landmarks|start of content|guide)\s*$", re.I)
+LONE_HEADING_RE = re.compile(r"^\s*(copyright( page)?|title page|landmarks|guide)\s*$", re.I)
 BACK_HEAD_RE = re.compile(r"^\s*(about the author|about jonathan kendall|also by .{0,60}|"
                           r"other books by .{0,60}|books by .{0,60})\s*$", re.I)
+
+
+SITE_RE = re.compile(r"\b[a-z0-9-]+\.(com|org|net|io)\b|\bgithub\.com/|^\s*rsacrack\s*·\s*onojk123\s*$", re.I)
+TITLE_LINE_RE = re.compile(r"^\s*(cover art\b|also in the series\b|also by jonathan kendall\b|"
+                           r"\[.{0,120}\bby jonathan kendall\]\s*$)", re.I)
+ALSO_IN_HEAD_RE = re.compile(r"^\s*also in the number country\s*$", re.I)
+SERIES_ENTRY_RE = re.compile(r"^\s*book [a-z]+\s*[—–-]\s*\S", re.I)
+
+
+def strip_title_page(text, front_frac=0.15, max_blocks=60):
+    """Remove title-page lines: site URLs, 'Also in The Number Country' lists, 'Cover art:'
+    credits, cover-image alt text. Only short blocks near the start of the book.
+    Returns (clean_text, removed_blocks)."""
+    blocks = text.split("\n\n")
+    window = min(max_blocks, max(10, int(len(blocks) * front_frac)))
+    keep, removed = [], []
+    in_also = False
+    for i, b in enumerate(blocks):
+        short = len(b) < 600
+        if i < window and short and ALSO_IN_HEAD_RE.match(b):
+            in_also = True; removed.append(b); continue
+        if in_also and SERIES_ENTRY_RE.match(b) and len(b) < 120:
+            removed.append(b); continue
+        in_also = False
+        if i < window and short and (TITLE_LINE_RE.match(b) or (SITE_RE.search(b) and len(b) < 300)):
+            removed.append(b); continue
+        keep.append(b)
+    return "\n\n".join(keep).strip() + "\n", removed
 
 
 def strip_back_matter(text, max_frac=0.05):
@@ -173,7 +201,8 @@ def strip_front_matter(text, front_frac=0.15, max_blocks=400):
     while i < len(blocks):
         b = blocks[i]
         lines = [l for l in b.split("\n") if l.strip()]
-        if i < window and (LONE_HEADING_RE.match(b) or (lines and all(LANDMARK_RE.match(l) for l in lines))):
+        numbered = lines and all(re.match(r"\d+\.\s", l) for l in lines)
+        if i < window and (LONE_HEADING_RE.match(b) or (numbered and LANDMARK_RE.match(lines[0]))):
             removed.append(b); i += 1; continue
         if i < window and COPYRIGHT_RE.search(b) and len(b) < 1500:
             removed.append(b); i += 1; continue
@@ -268,6 +297,8 @@ def main():
         removed = []
         if not args.no_strip:
             text, removed = strip_front_matter(text)
+            text, title = strip_title_page(text)
+            removed += title
             text, back = strip_back_matter(text)
             removed += back
         texts[name] = text
@@ -289,6 +320,11 @@ def main():
 
     for name, text in texts.items():
         (args.dst / f"{name}.txt").write_text(text, encoding="utf-8")
+    # A book removed from --src must not linger in the training text.
+    for stale in sorted(args.dst.glob("*.txt")):
+        if stale.stem not in texts and stale.stem not in seen:
+            stale.unlink()
+            print(f"  - removed stale {stale.name} (no source file any more)")
     for p in skipped:
         print(f"  ? {p.name}: unsupported type, skipped")
 
