@@ -1,0 +1,13 @@
+# Book text and derived data: never commit
+data/*
+!data/README.md
+
+# Training artifacts
+checkpoints/
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
